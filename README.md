@@ -53,6 +53,8 @@ npm i airsync -S
 yarn add airsync
 ```
 
+Requires Node.js 18 or newer. TypeScript declarations are included.
+
 ### Import
 
 You can use any of these methods to use airsync in your application
@@ -168,9 +170,31 @@ This will result in correct JSON + this code will run asynchronously no matter h
 
 Try it on [RunKit](https://npm.runkit.com/airsync)
 
+## What gets resolved
+
+`resolve()` walks plain objects and arrays and awaits every promise (or thenable) it finds, including promises inside the value of another promise. Everything else is returned as is: `Date`, `Map`, `Set`, typed arrays, `Buffer`, `RegExp`, `Error`, functions and instances of your own classes. Promises inside a `Map`, a `Set` or a class instance are not resolved.
+
+The result is a new object; the input is never changed. Pass `{ copy: false }` to get back the original objects and arrays for parts of the input that contain no promises, which saves copying large data:
+
+```js
+const result = await resolve({ user: getUser(), settings: bigSettingsObject }, { copy: false });
+result.settings === bigSettingsObject; // true
+```
+
 ## Max depth
 
-Default object depth supported by airsync is `64`.
+Default object depth supported by airsync is `64`. Deeper input, including circular structures, is rejected with an error naming the path where the limit was reached.
+
+## TypeScript
+
+The types follow the values: `resolve()` returns `Promise<Resolved<T>>`, where every promise in `T` is replaced by its value, and functions from `convertFn()` keep their parameter and return types while accepting promises.
+
+```ts
+import { resolve, convertFn, type Resolved, type AirsyncOptions } from 'airsync';
+
+const props = await resolve({ age: Promise.resolve(65), name: 'John' });
+// props: { age: number; name: string }
+```
 
 # 2. Async Function
 ## Problem
@@ -250,11 +274,24 @@ Following are the possible options
 
 | **Option**    | **Description**                                                                                                                                                             |
 | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`        | An identity for the function. Defaults to `<function>.name` - **IT MUST NOT CONTAIN SPACE**                                                                                 |
+| `name`        | An identity for the function. Defaults to `<function>.name` - **IT MUST NOT CONTAIN SPACE**. `resolve()` only calls the hooks when a `name` is set                            |
 | `description` | A description for the function                                                                                                                                              |
 | `startTime`   | Function for [server timing](https://www.w3.org/TR/server-timing/) - `(name, description) => {}` - the `name` and `description` is passed back to this function             |
-| `endTime`     | Function for [server timing](https://www.w3.org/TR/server-timing/) - `(name) => {}` - the `name` is passed back to this function                                            |
+| `endTime`     | Function for [server timing](https://www.w3.org/TR/server-timing/) - `(name) => {}` - called once, whether the work succeeds or fails                                       |
+| `keyStart`    | `resolve()` only - `(name, key) => {}` - called when a top-level key starts resolving                                                                                       |
+| `keyEnd`      | `resolve()` only - `(name, key) => {}` - called when the value of a top-level key has resolved                                                                              |
+| `copy`        | `resolve()` and `convertFn()` - set to `false` to return promise-free parts of the input as is instead of copying them. Default `true`                                      |
 | `debug`       | Boolean value to tell airsync whether debug logging is enabled or not. It will use a global `logger.debug()` object. If no such object exists, it will use `console.debug()` |
+
+`resolve()` takes the same options as its second argument:
+
+```javascript
+const props = await resolve({ user: getUser() }, {
+  name: 'props',
+  startTime: res.startTime,
+  endTime: res.endTime,
+});
+```
 
 ## Bulk Export (Advanced)
 
@@ -292,13 +329,13 @@ Alternatively, you can do it when importing like in example of `/examples/resolv
 
 If you have a function that returns an object, and you want to grab just one specific value from the object, you can use following `get` function to do that.
 
-This function used to be part of library. Since `1.0.4`, the `get()` function is removed (see CHANGELOG). However, if you need it, you can add it as utility in your project.
-
 ```js
 const { get } = require('airsync/get');
+// or
+import { get } from 'airsync/get';
 ```
 
-This function has peer dependency of [lodash.get](https://www.npmjs.com/package/lodash.get)
+Paths use the lodash style: `father.name`, `children[0].name`, `settings["dotted.key"]` or an array such as `['settings', 'dotted.key']`. The default value is returned only when the value at the path is `undefined`, so `0`, `false` and `''` come back as they are.
 
 ```javascript
 
@@ -308,14 +345,31 @@ const getProfile = async (uid) => ({
   father: {
     name: "Peter",
   },
+  children: [{ name: "Sam" }],
 });
 
 (async () => {
   console.log(await get(getProfile(), "father.name")); // output: Peter
+  console.log(await get(getProfile(), "children[0].name")); // output: Sam
   console.log(await get(getProfile(), "mother.name", "Steph")); // output: Steph
   console.log(await get(getProfile(), "brother.name")); // output: undefined
 })();
 ```
+
+# Development
+
+```bash
+yarn install
+yarn test            # run the tests once (Vitest), including the type tests
+yarn test:watch      # re-run tests on change
+yarn test:coverage   # tests with a coverage report in coverage/
+yarn build           # emit dist/ (JavaScript and .d.ts)
+yarn test:smoke      # check the built package through its public entry points
+```
+
+Development needs Node.js 22.12 or newer (for Vitest); the published package runs on Node.js 18 and newer.
+
+To release, create a GitHub release with a semver tag such as `v3.0.0`. The publish workflow runs the tests, publishes that version to npm with provenance, and commits the version and change log to `main`.
 
 # License
 

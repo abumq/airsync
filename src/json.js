@@ -18,6 +18,16 @@ const MAX_DEPTH = 64;
 
 const SPREAD_KEY_NAME = '__airsync_spread_key';
 
+/**
+ * `T` with every promise awaited, at any depth inside plain objects and arrays.
+ * @template T
+ * @typedef {T extends PromiseLike<infer U> ? Resolved<U>
+ *   : T extends Date | RegExp | Error | Map<any, any> | Set<any> | ArrayBuffer | ArrayBufferView | ((...args: any[]) => any) ? T
+ *   : T extends ReadonlyArray<infer E> ? Array<Resolved<E>>
+ *   : T extends object ? { [K in keyof T]: Resolved<T[K]> }
+ *   : T} Resolved
+ */
+
 const isThenable = v => typeof v.then === 'function';
 
 // Only plain objects and arrays are walked. Everything else (Date, Map, Set,
@@ -178,9 +188,10 @@ const createContext = (opts) => {
  *
  * This can also create special JSON with spreaded values instead of keyed values.
  * (see [spread operator](https://github.com/abumq/airsync#spread-operator))
- * @param {*} val Object or Array
- * @param {*} opts AirSync options. See [options](https://github.com/abumq/airsync#options)
- * @returns Resulting JSON
+ * @template T
+ * @param {T} val Object, array or promise. Any other value is returned as is.
+ * @param {import('./fn').AirsyncOptions} [opts] AirSync options. See [options](https://github.com/abumq/airsync#options)
+ * @returns {T extends object ? Promise<Resolved<T>> : T} Resulting JSON
  */
 const json = (val, opts = {}) => {
   if (val === null || typeof val !== 'object') {
@@ -211,6 +222,9 @@ const json = (val, opts = {}) => {
 
 /**
  * Flags the field to be spreaded in resulting JSON.
+ * @param {string} [uid] Optional readable part of the key
+ * @param {() => number} [rnd] Random source, used to keep keys unique
+ * @returns {string}
  */
 const spread = (uid = '', rnd = Math.random) => `${SPREAD_KEY_NAME}::${uid}::${rnd()}`;
 
