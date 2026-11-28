@@ -17,7 +17,7 @@
 const { fn, exec, fnExport } = require('./fn');
 const { json, spread } = require('./json');
 
-const fnjson = (theSyncFunc, opts = {}) => fn(async (obj, ...anythingElse) => theSyncFunc(await json(obj), ...anythingElse), opts);
+const fnjson = (theSyncFunc, opts = {}) => fn(async (obj, ...anythingElse) => theSyncFunc(await json(obj, { copy: opts && opts.copy }), ...anythingElse), opts);
 
 // default export
 module.exports = fnjson;

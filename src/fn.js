@@ -67,33 +67,29 @@ const exec = async (optOrFn, ...args) => {
   if (typeof options.startTime === 'function') {
     options.startTime(options.name, options.description);
   }
-  const argsAsPromises = args.map(curr => Promise.resolve(curr));
-  return Promise.all(argsAsPromises).then(async results => {
-    try {
-      const finalResult = await Promise.resolve(func(...results));
-      if (options.debug) {
-        const _logger = global.logger || console;
-        try {
-          _logger.debug('airsync: Resolving %s: %s', options.name || '<unnamed>', JSON.stringify(finalResult, null, 2));
-        } catch (err) {
-          _logger.debug('airsync: Resolving %s: %s', options.name || '<unnamed>', finalResult);
-        }
-      }
-      return finalResult;
-    } finally {
-      if (typeof options.endTime === 'function') {
-        options.endTime(options.name);
+  try {
+    const results = await Promise.all(args);
+    const finalResult = await func(...results);
+    if (options.debug) {
+      const _logger = global.logger || console;
+      try {
+        _logger.debug('airsync: Resolving %s: %s', options.name || '<unnamed>', JSON.stringify(finalResult, null, 2));
+      } catch (err) {
+        _logger.debug('airsync: Resolving %s: %s', options.name || '<unnamed>', finalResult);
       }
     }
-  }).catch(error => {
-    if (typeof options.endTime === 'function') {
-      options.endTime(options.name);
-    }
+    return finalResult;
+  } catch (error) {
     if (error instanceof Error) {
       throw error;
     }
-    throw new Error(error);
-  });
+    throw new Error(String(error), { cause: error });
+  } finally {
+    // runs exactly once whether the args, the function, or neither failed
+    if (typeof options.endTime === 'function') {
+      options.endTime(options.name);
+    }
+  }
 };
 
 /**
@@ -110,9 +106,11 @@ const fn = (func, opt = {}) => {
   if (typeof func !== 'function') {
     throw new TypeError(`${func} is not a function`);
   }
-  const finalFunc = (...args) => exec(opt, func, ...args);
+  // own copy: setOptions() must not leak into other functions sharing the same options object
+  const ownOptions = { ...(opt || {}) };
+  const finalFunc = (...args) => exec(ownOptions, func, ...args);
   finalFunc._isAirsync = true;
-  finalFunc._airsyncOptions = opt || {};
+  finalFunc._airsyncOptions = ownOptions;
   finalFunc.setOptions = ({ startTime, endTime, debug, name, description }) => {
     // we use destructured option instead of Object.keys in params for performance
     finalFunc._airsyncOptions.endTime = endTime || finalFunc._airsyncOptions.endTime;
@@ -128,11 +126,12 @@ const fnExport = (obj) => {
   if (!obj || typeof obj !== 'object') {
     return obj;
   }
-  return Object.keys(obj).reduce((accum, curr) => ({
-    ...accum,
-    [curr]: (!obj[curr] || obj[curr]._isAirsync || typeof obj[curr] !== 'function')
-      ? obj[curr] : fn(obj[curr]),
-  }), {});
+  const result = {};
+  for (const key of Object.keys(obj)) {
+    const value = obj[key];
+    result[key] = (!value || value._isAirsync || typeof value !== 'function') ? value : fn(value);
+  }
+  return result;
 };
 
 module.exports.fn = fn;
