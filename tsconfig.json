@@ -1,32 +1,21 @@
 {
-  "ts-node": {
-    "files": true,
-    "require": ["tsconfig-paths/register"]
-  },
   "compilerOptions": {
     "allowJs": true,
-    
-    "target": "es2021",
     "declaration": true,
-    "module": "commonjs",
-    "rootDir": "./src",
 
-    "outDir": "./build",
-    "esModuleInterop": true,
-    "forceConsistentCasingInFileNames": true,
+    "target": "es2022",
+    "lib": ["es2022"],
+    "module": "commonjs",
+    "moduleResolution": "node10",
+    "types": [],
+
+    "rootDir": "./src",
+    "outDir": "./dist",
 
     "strict": true,
-    
-    "skipLibCheck": true,
-    "resolveJsonModule": true
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "skipLibCheck": true
   },
-  "exclude": [
-    "node_modules",
-    "docs",
-    "dist",
-    "tests",
-    "build",
-    "examples"
-  ]
+  "include": ["src"]
 }
-

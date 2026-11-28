@@ -1,44 +1,59 @@
 name: Publish to NPM
 
+# Create a GitHub release with a semver tag (for example v3.0.0).
+# The tag decides the published version.
+
 on:
   release:
     types: [published]
+
 permissions:
   contents: write
+  id-token: write # npm provenance
+
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - uses: actions/setup-node@v3
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
-          node-version: 16
-      - run: yarn
+          node-version: 24.x
+          cache: yarn
+      - run: yarn install --frozen-lockfile
       - run: yarn test:ci
+      - run: yarn build
+      - run: yarn test:smoke
 
   publish-npm:
-    needs: build
+    needs: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - uses: actions/setup-node@v3
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
-          node-version: 16
+          node-version: 24.x
           registry-url: https://registry.npmjs.org/
+          cache: yarn
       - name: Git configuration
         run: |
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config --global user.name "GitHub Actions"
-      - run: yarn
-      - run: npm version patch
-      - run: npm publish --patch
+      - run: yarn install --frozen-lockfile
+      - name: Set version from the release tag
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      # prepack runs the build
+      - run: npm publish --provenance --access public
         env:
-          NODE_AUTH_TOKEN: ${{secrets.npm_token}}
+          NODE_AUTH_TOKEN: ${{ secrets.npm_token }}
       - name: Update change log
         run: |
-          sed -i "s/## Unreleased/## Unreleased\n\n## $(npm info airsync version)/g" CHANGELOG.md
-      - name: Commit the update
+          sed -i "s/## Unreleased/## Unreleased\n\n## ${VERSION}/" CHANGELOG.md
+      - name: Commit the release
         run: |
-          git add .
-          git commit --amend --no-edit
+          git add package.json CHANGELOG.md
+          git commit -m "Release v${VERSION}"
           git push origin HEAD:main

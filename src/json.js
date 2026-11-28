@@ -16,172 +16,215 @@
 
 const MAX_DEPTH = 64;
 
-const ARRAY_TYPES = {
-  'Array': Array,
-  // TypedArray - https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/TypedArray
-  'Int8Array': Int8Array,
-  'Uint8Array': Uint8Array,
-  'Uint8ClampedArray': Uint8ClampedArray,
-  'Int16Array': Int16Array,
-  'Uint16Array': Uint16Array,
-  'Int32Array': Int32Array,
-  'Uint32Array': Uint32Array,
-  'Float32Array': Float32Array,
-  'Float64Array': Float64Array,
-  'BigInt64Array': BigInt64Array,
-  'BigUint64Array': BigUint64Array,
-};
-
-const TYPED_ARRAY_NAMES = Object.keys(ARRAY_TYPES);
-
-// List of items that do not require
-// any further resolution and must be returned
-// as is.
-const NO_RESOLUTION_CLASS_LIST = [
-  'Date', 'Set', 'Map',
-
-  'ArrayBuffer', 'SharedArrayBuffer',
-  ...TYPED_ARRAY_NAMES,
-];
-
 const SPREAD_KEY_NAME = '__airsync_spread_key';
 
-// if [].from() is available use that otherwise use constructor
-const createArrInstance = (ArrayInstanceType, items) =>
-  typeof ArrayInstanceType.from === 'function' ? ArrayInstanceType.from(items)
-    : new ArrayInstanceType(...items);
+/**
+ * `T` with every promise awaited, at any depth inside plain objects and arrays.
+ * @template T
+ * @typedef {T extends PromiseLike<infer U> ? Resolved<U>
+ *   : T extends Date | RegExp | Error | Map<any, any> | Set<any> | ArrayBuffer | ArrayBufferView | ((...args: any[]) => any) ? T
+ *   : T extends ReadonlyArray<infer E> ? Array<Resolved<E>>
+ *   : T extends object ? { [K in keyof T]: Resolved<T[K]> }
+ *   : T} Resolved
+ */
 
-// do not use Array.isArray as it won't resolve typed arrays
-const isArrayType = o => o && !!ARRAY_TYPES[o.constructor.name];
+const isThenable = v => typeof v.then === 'function';
 
-const createArray = (arr, depth, currentKey, opts = {}) => {
-  if (depth === MAX_DEPTH) {
-    throw new Error(`Exceeded array depth supported by airsync ${depth} at ${currentKey}`);
-  }
-
-  if (!arr) {
-    return Promise.resolve(arr);
-  }
-
-  const ArrayInstanceType = ARRAY_TYPES[arr.constructor.name] || Array;
-
-  if (opts.name && typeof opts.startTime === 'function') {
-    opts.startTime(opts.name, opts.description);
-  }
-
-  return Promise.all(arr.map((curr) => {
-      if (isArrayType(curr)) {
-        return createArray(curr, depth + 1, currentKey);
-      }
-
-      const result = json(curr, opts);
-      if (opts.name && typeof opts.endTime === 'function') {
-        opts.endTime(opts.name);
-      }
-      return result;
-    }))
-    .then(items => createArrInstance(ArrayInstanceType, items))
-    .catch(error => {
-      if (opts.name && typeof opts.endTime === 'function') {
-        opts.endTime(opts.name);
-      }
-      if (error instanceof Error) {
-        throw error;
-      }
-      throw new Error(error);
-    })
+// Only plain objects and arrays are walked. Everything else (Date, Map, Set,
+// typed arrays, Buffer, RegExp, Error, class instances) is returned as is, so
+// prototypes and identity survive resolution.
+const isPlainObject = (v) => {
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
 };
 
-const createObject = (obj, depth, currentKey, opts = {}) => {
+const toError = (error) => (error instanceof Error
+  ? error
+  : new Error(String(error), { cause: error }));
 
-  if (depth === MAX_DEPTH) {
-    throw new Error(`Exceeded object depth supported by airsync ${depth} at ${currentKey}`);
+const setKey = (target, key, value) => {
+  if (key === '__proto__') {
+    // plain assignment would replace the result's prototype
+    Object.defineProperty(target, key, {
+      value, enumerable: true, writable: true, configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+};
+
+// If a sibling throws synchronously, promises already started for earlier
+// siblings would never be awaited; silence them so they cannot surface as
+// unhandled rejections after the caller has already received the error.
+const walkOrAbandon = (pending, fn) => {
+  try {
+    return fn();
+  } catch (error) {
+    if (pending) pending.forEach(p => p.catch(() => {}));
+    throw error;
+  }
+};
+
+// Each walk returns either the final value synchronously or a Promise of it.
+// A Promise is only created where a thenable actually exists, and each value
+// is visited once, so cost is linear in the size of the input.
+const walk = (value, depth, ctx, path) => {
+  if (value === null || typeof value !== 'object') {
+    return value;
   }
 
-  if (!obj) {
-    return Promise.resolve(obj);
+  if (depth > MAX_DEPTH) {
+    throw new Error(`Exceeded depth supported by airsync (${MAX_DEPTH}) at ${path} - possible circular reference`);
   }
 
-  if (typeof obj === 'object' && typeof obj.then === 'function') {
-    // inside promise
-    return Promise.resolve(obj)
+  if (isThenable(value)) {
+    // resolved values may themselves contain promises
+    return Promise.resolve(value).then(resolved => walk(resolved, depth + 1, ctx, path));
   }
 
-  if (obj.constructor) {
-    const constructorName = obj.constructor.name;
-    if (NO_RESOLUTION_CLASS_LIST.some(f => f === constructorName)) {
-      if (TYPED_ARRAY_NAMES.some(f => f === constructorName)) {
-        return createArray(obj, 0, currentKey, opts);
-      }
+  if (Array.isArray(value)) {
+    return walkArray(value, depth, ctx, path);
+  }
+
+  if (!isPlainObject(value)) {
+    return value;
+  }
+
+  return walkObject(value, depth, ctx, path);
+};
+
+const walkArray = (arr, depth, ctx, path) => {
+  const out = new Array(arr.length);
+  let pending = null;
+  let changed = false;
+
+  for (let i = 0; i < arr.length; i++) {
+    const item = arr[i];
+    const result = walkOrAbandon(pending, () => walk(item, depth + 1, ctx, `${path}[${i}]`));
+    if (result instanceof Promise) {
+      changed = true;
+      (pending || (pending = [])).push(result.then((v) => { out[i] = v; }));
+    } else {
+      changed = changed || result !== item;
+      out[i] = result;
+    }
+  }
+
+  if (pending) {
+    return Promise.all(pending).then(() => out);
+  }
+  return changed || ctx.copy ? out : arr;
+};
+
+const walkObject = (obj, depth, ctx, path) => {
+  const keys = Object.keys(obj);
+  const values = new Array(keys.length);
+  const isRoot = depth === 0;
+  let pending = null;
+  let changed = false;
+  let hasSpread = false;
+
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const original = obj[key];
+
+    if (isRoot) ctx.keyStart(key);
+
+    const result = walkOrAbandon(pending, () => walk(original, depth + 1, ctx, path ? `${path}.${key}` : key));
+
+    if (key.indexOf(SPREAD_KEY_NAME) === 0) {
+      hasSpread = true;
+    }
+
+    if (result instanceof Promise) {
+      changed = true;
+      (pending || (pending = [])).push(result.then((v) => {
+        values[i] = v;
+        if (isRoot) ctx.keyEnd(key);
+      }));
+    } else {
+      changed = changed || result !== original;
+      values[i] = result;
+      if (isRoot) ctx.keyEnd(key);
+    }
+  }
+
+  const build = () => {
+    if (!changed && !hasSpread && !ctx.copy) {
       return obj;
     }
-  }
-
-  if (typeof obj === 'object') {
-    const keys = Object.keys(obj);
-    if (opts.name && typeof opts.startTime === 'function') {
-      opts.startTime(opts.name, opts.description);
+    const out = {};
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].indexOf(SPREAD_KEY_NAME) === 0) {
+        Object.assign(out, values[i]);
+      } else {
+        setKey(out, keys[i], values[i]);
+      }
     }
-    return Promise.all(keys.map(key => createObject(obj[key], depth + 1, key)))
-      .then(async (values) => {
-        const finalResult = {};
-        for (let keyIdx in keys) {
-          const key = keys[keyIdx];
-          if (opts.name && typeof opts.keyStart === 'function') {
-            opts.keyStart(opts.name, key);
-          }
-          const finalValue = await createObject(values[keyIdx], 0, key);
-          
-          if (opts.name && typeof opts.keyEnd === 'function') {
-            opts.keyEnd(opts.name, key);
-          }
-          if (key.indexOf(SPREAD_KEY_NAME) === 0) {
-            Object.assign(finalResult, finalValue);
-          } else {
-            Object.assign(finalResult, { [key] : finalValue });
-          }
-        }
-        if (opts.name && typeof opts.endTime === 'function') {
-          opts.endTime(opts.name);
-        }
-        return finalResult;
-      })
-      .catch(error => {
-        if (opts.name && typeof opts.endTime === 'function') {
-          opts.endTime(opts.name);
-        }
-        if (error instanceof Error) {
-          throw error;
-        }
-        throw new Error(error);
-      })
-  }
-  return obj;
+    return out;
+  };
+
+  return pending ? Promise.all(pending).then(build) : build();
+};
+
+const createContext = (opts) => {
+  const named = Boolean(opts.name);
+  const call = (hook, ...args) => {
+    if (named && typeof opts[hook] === 'function') opts[hook](opts.name, ...args);
+  };
+  return {
+    // copy: true (default) keeps the historic "always returns a fresh copy" contract.
+    // copy: false returns the original object/array for any subtree that has no promises.
+    copy: opts.copy !== false,
+    keyStart: key => call('keyStart', key),
+    keyEnd: key => call('keyEnd', key),
+    start: () => call('startTime', opts.description),
+    end: () => call('endTime'),
+  };
 };
 
 /**
  * Create JSON from promises without extracting functions or multiple await
- * 
+ *
  * This can also create special JSON with spreaded values instead of keyed values.
  * (see [spread operator](https://github.com/abumq/airsync#spread-operator))
- * @param {*} val Object or Array
- * @param {*} opts AirSync options. See [options](https://github.com/abumq/airsync#options)
- * @returns Resulting JSON
+ * @template T
+ * @param {T} val Object, array or promise. Any other value is returned as is.
+ * @param {import('./fn').AirsyncOptions} [opts] AirSync options. See [options](https://github.com/abumq/airsync#options)
+ * @returns {T extends object ? Promise<Resolved<T>> : T} Resulting JSON
  */
 const json = (val, opts = {}) => {
-  if (!val || val === null || typeof val !== 'object') {
+  if (val === null || typeof val !== 'object') {
     return val;
   }
 
-  if (isArrayType(val)) {
-    return createArray(val, 0, '<root array>', opts);
+  const ctx = createContext(opts || {});
+  ctx.start();
+
+  let result;
+  try {
+    result = walk(val, 0, ctx, '');
+  } catch (error) {
+    ctx.end();
+    return Promise.reject(toError(error));
   }
 
-  return createObject(val, 0, '<root>', opts);
+  if (result instanceof Promise) {
+    return result.then(
+      (v) => { ctx.end(); return v; },
+      (error) => { ctx.end(); throw toError(error); },
+    );
+  }
+
+  ctx.end();
+  return Promise.resolve(result);
 };
 
 /**
  * Flags the field to be spreaded in resulting JSON.
+ * @param {string} [uid] Optional readable part of the key
+ * @param {() => number} [rnd] Random source, used to keep keys unique
+ * @returns {string}
  */
 const spread = (uid = '', rnd = Math.random) => `${SPREAD_KEY_NAME}::${uid}::${rnd()}`;
 
