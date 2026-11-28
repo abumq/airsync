@@ -16,32 +16,48 @@
   </a>
 </p>
 
-# What It Does
-AirSync addresses the complexity of handling multiple asynchronous operations in JavaScript. Typically, developers use multiple await statements to resolve promises, which can lead to verbose and less maintainable code. AirSync introduces a `resolve()` function that enables the resolution of an entire object containing promises with a single await. This approach not only streamlines the code but also leverages non-blocking I/O, improving performance.
+# The Problem
 
-For instance, instead of writing:
+Server code often builds one object from many async calls, such as page props or an API response. The natural way to write it is also the slow way:
 
 ```javascript
-const data = {
-  user: await getUser(),
-  posts: await getPosts(),
-  comments: await getComments(),
-};
+const props = {
+  user: await getUser(id),       // waits ~100ms
+  posts: await getPosts(id),     // then waits another ~100ms
+  comments: await getComments(id), // and another
+};                               // ~300ms, though none of these depend on each other
 ```
 
-With AirSync, you can write:
+Each `await` blocks the next call. `Promise.all` fixes the timing but loses the shape: you juggle array positions, and nesting or calls that depend on another call's result get messy fast.
+
+# What AirSync Does
+
+You write the object you want with promises in it, and `resolve()` gives you the same object with every promise replaced by its value, at any depth, with one `await`:
 
 ```javascript
-const data = await resolve({
-  user: getUser(),
-  posts: getPosts(),
-  comments: getComments(),
+const { resolve, convertFn } = require('airsync');
+
+const props = await resolve({
+  user: getUser(id),
+  posts: getPosts(id),
+  sidebar: { comments: getComments(id) }, // nested promises work too
+}); // ~100ms: all three run at the same time
+```
+
+For calls that need another call's result, wrap the function with `convertFn()` and pass the promise straight in. It waits only for its own inputs while everything else keeps running:
+
+```javascript
+const getRecommendations = convertFn((user) => recommendFor(user.interests));
+
+const user = getUser(id); // not awaited
+const props = await resolve({
+  user,
+  posts: getPosts(id),                   // starts now
+  recommendations: getRecommendations(user), // starts as soon as user is ready
 });
 ```
 
-This method ensures that all promises are initiated concurrently and resolved together, leading to more efficient and cleaner code.
-
-Additionally, AirSync provides utilities like `convertFn()` to adapt existing functions for asynchronous contexts and `exportFns()` to simplify module exports. These tools collectively enhance the developer experience when working with asynchronous operations in Node.js.
+AirSync doesn't make any single call faster. It makes writing code where independent calls run concurrently the easy default, instead of `await` after `await`.
 
 # Getting Started
 
